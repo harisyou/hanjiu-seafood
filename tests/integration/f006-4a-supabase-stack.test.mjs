@@ -92,29 +92,125 @@ function ownsMaintenance(state,audit,operationId,versions){
     && audit?.new_version===versions[0] && versions.includes(state.version);
 }
 
-async function removeAndVerify(db,path){
+const storageCodes=new Set(['NoSuchKey','not_found','NoSuchBucket','TenantNotFound','InvalidJWT',
+  'AccessDenied','unauthorized','InvalidRequest','InvalidKey','InternalError','DatabaseError','SlowDown']);
+
+function storageError(body){
+  const code=[body?.code,body?.error].find(value=>storageCodes.has(value)) ?? null;
+  const reportedStatus=body?.statusCode ?? body?.httpStatusCode;
+  return {code,reportedStatus:reportedStatus===404||reportedStatus==='404'?404:null};
+}
+
+function missingObject(status,error){
+  return ['NoSuchKey','not_found'].includes(error.code) &&
+    (status===404 || (status===400 && error.reportedStatus===404));
+}
+
+async function removeAndVerify(db,path,{setStage,records,scope='storage',request=fetch,deleteObject=true}){
+  assert.match(path,/^maintenance-tests\/[a-f0-9]{32}\/(before|blocked)\.txt$/);
+  const root=`${base}/storage/v1/object`;
   const serviceHeaders=headers(process.env.MAINTENANCE_SUPABASE_SERVICE_KEY);
-  const url=`${base}/storage/v1/object/product-images/${path}`;
+  const jsonHeaders={...serviceHeaders,'Content-Type':'application/json'};
+  const check=async (step,method,url,options,expected,verify)=>{
+    setStage(`${scope}.${step}.request`);
+    const pending={stage:`${scope}.${step}.request`,method,status:null,expected,actual:'request_pending',code:null};
+    records.push(pending);
+    const response=await request(url,{method,cache:'no-store',...options});
+    pending.actual='response_received';
+    pending.status=response.status;
+    const phase=step==='delete'?'response':'verify';
+    setStage(`${scope}.${step}.${phase}`);
+    const record={...pending,stage:`${scope}.${step}.${phase}`};
+    records.push(record);
+    let body;
+    // A successful GET may return an object body. No object bytes enter evidence.
+    if(step==='get'&&response.ok) await response.body?.cancel();
+    else try { body=await response.json(); } catch {}
+    const error=storageError(body);
+    record.code=error.code;
+    record.reportedStatus=error.reportedStatus;
+    record.actual=verify(response.status,body,error);
+    assert.equal(record.actual,'PASS','Storage verification failed; see structured evidence');
+  };
   const exists=async()=> (await db.query(
     "select count(*)::int n from storage.objects where bucket_id='product-images' and name=$1",[path]
   )).rows[0].n;
-  if(await exists()){
-    const deletion=await fetch(`${base}/storage/v1/object/product-images`,{
-      method:'DELETE',headers:{...serviceHeaders,'Content-Type':'application/json'},
-      body:JSON.stringify({prefixes:[path]})
-    });
-    assert.ok(deletion.ok,`Storage DELETE failed (HTTP ${deletion.status})`);
+  setStage(`${scope}.metadata.lookup`);
+  if(deleteObject && await exists()){
+    await check('delete','DELETE',`${root}/product-images`,{
+      headers:jsonHeaders,body:JSON.stringify({prefixes:[path]})
+    },'HTTP 200 with JSON array',(status,body)=>status===200&&Array.isArray(body)?'PASS':'unexpected_delete_response');
+  } else {
+    records.push({stage:`${scope}.delete.request`,method:'DELETE',status:null,expected:'delete only during cleanup and if metadata exists',actual:deleteObject?'skipped_metadata_absent':'skipped_verify_only',code:null});
   }
-  assert.equal(await exists(),0,'Storage metadata remains');
-  assert.equal((await fetch(url,{headers:serviceHeaders,cache:'no-store'})).status,404,'Storage GET did not confirm absence');
+  setStage(`${scope}.metadata.verify`);
+  const count=await exists();
+  records.push({stage:`${scope}.metadata.verify`,method:null,status:null,expected:0,actual:count,code:null});
+  assert.equal(count,0,'Storage metadata remains');
+  await check('get','GET',`${root}/authenticated/product-images/${path}`,{headers:serviceHeaders},
+    'object-not-found HTTP 404 or legacy HTTP 400 with embedded 404',
+    (status,_,error)=>missingObject(status,error)?'PASS':'object_absence_not_confirmed');
   const prefix=path.slice(0,path.lastIndexOf('/'));
-  const list=await fetch(`${base}/storage/v1/object/list/product-images`,{
-    method:'POST',headers:{...serviceHeaders,'Content-Type':'application/json'},
-    body:JSON.stringify({prefix,limit:100})
+  const name=path.split('/').at(-1);
+  await check('list','POST',`${root}/list/product-images`,{
+    headers:jsonHeaders,body:JSON.stringify({prefix,limit:100,offset:0})
+  },'HTTP 200 with complete JSON list excluding target',(status,body)=>{
+    if(status!==200||!Array.isArray(body)||body.length>=100||
+      !body.every(entry=>typeof entry?.name==='string')) return 'unexpected_or_truncated_list';
+    return body.some(entry=>entry.name===name)?'object_still_listed':'PASS';
   });
-  const entries=JSON.parse(await expectSuccess(list,'cleanup Storage list'));
-  assert.ok(Array.isArray(entries)&&!entries.some(entry=>entry.name===path.split('/').at(-1)),'Storage list did not confirm absence');
 }
+
+test('object absence rejects arbitrary HTTP 400 and unrelated 404 responses',()=>{
+  assert.equal(missingObject(404,storageError({code:'NoSuchKey'})),true);
+  assert.equal(missingObject(400,storageError({statusCode:'404',error:'not_found'})),true);
+  assert.equal(missingObject(400,storageError({code:'NoSuchKey'})),false);
+  assert.equal(missingObject(404,storageError({code:'NoSuchBucket'})),false);
+  assert.equal(missingObject(404,storageError({code:'InvalidJWT'})),false);
+  assert.equal(missingObject(404,storageError({message:'NoSuchKey'})),false);
+});
+
+test('cleanup verifies metadata and reports a failed authenticated GET without exposing payload',async()=>{
+  const records=[];
+  const requests=[];
+  let stage;
+  let count=1;
+  await assert.rejects(removeAndVerify({query:async()=>({rows:[{n:count--}]})},
+    'maintenance-tests/00000000000000000000000000000000/before.txt',{
+      setStage:value=>{stage=value;},records,scope:'cleanup.storage',
+      request:async(url,options)=>{
+        requests.push({url,...options});
+        return options.method==='DELETE'
+          ? Response.json([])
+          : Response.json({code:'InvalidJWT',message:'secret token'},{status:401});
+      }
+    }),/Storage verification failed/);
+  assert.equal(stage,'cleanup.storage.get.verify');
+  assert.deepEqual(JSON.parse(requests[0].body),{prefixes:['maintenance-tests/00000000000000000000000000000000/before.txt']});
+  assert.match(requests[1].url,/object\/authenticated\/product-images\//);
+  assert.equal(records.at(-1).status,401);
+  assert.equal(records.at(-1).code,'InvalidJWT');
+  assert.doesNotMatch(JSON.stringify(records),/secret token|Authorization/);
+});
+
+test('absence verification requires both a recognized GET error and an empty target listing',async()=>{
+  for(const listed of [false,true]){
+    const records=[];
+    const result=removeAndVerify({query:async()=>({rows:[{n:0}]})},
+      'maintenance-tests/00000000000000000000000000000000/blocked.txt',{
+        setStage:()=>{},records,deleteObject:false,
+        request:async(_,options)=>{
+          if(options.method==='GET') return Response.json({code:'NoSuchKey',statusCode:'404'},{status:400});
+          assert.equal(options.method,'POST');
+          assert.equal(JSON.parse(options.body).prefix,'maintenance-tests/00000000000000000000000000000000');
+          return Response.json(listed?[{name:'blocked.txt'}]:[]);
+        }
+      });
+    if(listed) await assert.rejects(result,/Storage verification failed/);
+    else await result;
+    assert.equal(records.at(-1).actual,listed?'object_still_listed':'PASS');
+  }
+});
 
 test('cleanup requires matching enable audit, operation and version',()=>{
   const state={active:true,enabled_operation_id:'run',version:'2'};
@@ -140,7 +236,7 @@ async function verifyDisposableIdentity(db){
   assert.ok(new Date(row.expires_at)>new Date(),'disposable authorization expired');
 }
 
-async function ensureInactiveAndCleanup({probeTable,storagePaths,operationId,versions,apiVerified,setStage}){
+async function ensureInactiveAndCleanup({probeTable,storagePaths,operationId,versions,apiVerified,setStage,storageChecks}){
   setStage('cleanup.connect');
   const recovery=ownerClient();
   try{
@@ -170,7 +266,7 @@ async function ensureInactiveAndCleanup({probeTable,storagePaths,operationId,ver
     await db.connect();
     await verifyDisposableIdentity(db);
     setStage('cleanup.storage_verify');
-    for(const path of storagePaths) await removeAndVerify(db,path);
+    for(const path of storagePaths) await removeAndVerify(db,path,{setStage,records:storageChecks,scope:'cleanup.storage'});
   } finally { await db.end(); }
 }
 
@@ -181,7 +277,7 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
   const beforePath=`maintenance-tests/${runId}/before.txt`;const blockedPath=`maintenance-tests/${runId}/blocked.txt`;let testError;let started=false;let apiVerified=false;
   const operationId=crypto.randomUUID();const versions=[];const attemptedPaths=new Set();
   const evidence={origin:null,time:new Date().toISOString(),commit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
-    operationId,runId,http:[],storage:{metadata:'UNVERIFIED',apiVisible:'UNVERIFIED',s3Visible:'UNVERIFIED',physical:'UNVERIFIED'},cleanup:'NOT_STARTED'};
+    operationId,runId,http:[],storageChecks:[],storage:{metadata:'UNVERIFIED',apiVisible:'UNVERIFIED',s3Visible:'UNVERIFIED',physical:'UNVERIFIED'},cleanup:'NOT_STARTED'};
   try{
     db=ownerClient();
     stage='connection.open';
@@ -228,7 +324,7 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
     await expectSuccess(await observed('inactive service-role Storage upload','POST',()=>fetch(`${base}/storage/v1/object/product-images/${beforePath}`,{method:'POST',headers:{...headers(service),'Content-Type':'text/plain','x-upsert':'true'},body:'before maintenance'})),'inactive service-role Storage upload');
     assert.equal((await db.query('select count(*) n from storage.objects where bucket_id=$1 and name=$2',['product-images',beforePath])).rows[0].n,'1');
     stage='storage.inactive_delete_verify';
-    await removeAndVerify(db,beforePath);
+    await removeAndVerify(db,beforePath,{setStage:value=>{stage=value;},records:evidence.storageChecks});
 
     stage='maintenance.enable';
     await db.query('select maintenance_private.enable($1,$2,$3,1800,$4,true,true,true)',[operationId,state.version,'isolated Supabase integration',`integration-${runId}`]);
@@ -244,9 +340,8 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
     stage='storage.active_upload';
     attemptedPaths.add(blockedPath);
     await expectMaintenance(await fetch(`${base}/storage/v1/object/product-images/${blockedPath}`,{method:'POST',headers:{...headers(service),'Content-Type':'text/plain','x-upsert':'true'},body:'must not persist'}),'service-role Storage upload',evidence.http);
-    assert.equal((await db.query('select count(*) n from storage.objects where bucket_id=$1 and name=$2',['product-images',blockedPath])).rows[0].n,'0','blocked upload created metadata');
-    assert.equal((await fetch(`${base}/storage/v1/object/product-images/${blockedPath}`,{headers:headers(service)})).status,404,'blocked upload left an API-accessible orphan');
-    const list=await fetch(`${base}/storage/v1/object/list/product-images`,{method:'POST',headers:serviceHeaders,body:JSON.stringify({prefix:`maintenance-tests/${runId}`,limit:100})});assert.doesNotMatch(await expectSuccess(list,'Storage orphan listing'),/blocked\.txt/);
+    await removeAndVerify(db,blockedPath,{setStage:value=>{stage=value;},records:evidence.storageChecks,
+      scope:'active.storage',deleteObject:false});
     evidence.storage.metadata='ABSENT';
     evidence.storage.apiVisible='ABSENT';
 
@@ -266,7 +361,7 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
     await db?.end().catch(()=>{});
     if(started){
       try {
-        await ensureInactiveAndCleanup({probeTable,storagePaths:attemptedPaths,operationId,versions,apiVerified,setStage:value=>{stage=value;}});
+        await ensureInactiveAndCleanup({probeTable,storagePaths:attemptedPaths,operationId,versions,apiVerified,setStage:value=>{stage=value;},storageChecks:evidence.storageChecks});
         evidence.cleanup='PASS';
       } catch(error) {
         evidence.cleanupFailure=diagnostic(stage,error);
