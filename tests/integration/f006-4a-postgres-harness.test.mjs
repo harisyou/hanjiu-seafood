@@ -94,24 +94,28 @@ test('F006-4a real PostgreSQL multi-session gate and drain', {skip:!enabled}, as
   await assert.rejects(owner.query("update maintenance_private.maintenance_events set reason='rewrite'"),/maintenance_audit_append_only/);
 
   const disableOp=crypto.randomUUID();
-  await owner.query('select maintenance_private.disable($1,2,$2)',[disableOp,'first cycle complete']);
-  await owner.query('select maintenance_private.disable($1,2,$2)',[disableOp,'idempotent replay']);
+  await owner.query('select maintenance_private.recover_fail_closed($1,2,$2)',[crypto.randomUUID(),'prove recovery remains active']);
+  assert.equal((await owner.query('select active from maintenance_private.maintenance_state')).rows[0].active,true);
+  await owner.query('select maintenance_private.disable($1,3,$2)',[disableOp,'first cycle complete']);
+  await owner.query('select maintenance_private.disable($1,3,$2)',[disableOp,'idempotent replay']);
   await app.query('select maintenance_private.enforce_api_request()');
   const hookActor=(await owner.query('select * from public.prehook_log order by ctid desc limit 1')).rows[0];
   assert.equal(hookActor.session_name,'authenticated'); assert.equal(hookActor.current_name,'authenticated');
   await app.query("select set_config('request.method','',false),set_config('request.jwt.claims','',false)");
   await app.query('begin isolation level repeatable read');
   await app.query('select * from public.maintenance_probe');
-  const reenable=owner.query('select maintenance_private.enable($1,3,$2,1800,$3,true,true,true)',[crypto.randomUUID(),'drain test','test-revision']);
+  const nextOp=crypto.randomUUID();
+  const reenable=owner.query('select maintenance_private.enable($1,4,$2,1800,$3,true,true,true)',[nextOp,'drain test','test-revision']);
   await new Promise(resolve=>setTimeout(resolve,150));
   const pending=await Promise.race([reenable.then(()=>false),new Promise(resolve=>setTimeout(()=>resolve(true),100))]);
   assert.equal(pending,true,'enable must wait for the old relation snapshot/lock');
   await app.query('rollback');
   await reenable;
-  await owner.query('select maintenance_private.recover_fail_closed($1,4,$2)',[crypto.randomUUID(),'prove recovery remains active']);
-  assert.equal((await owner.query('select active from maintenance_private.maintenance_state')).rows[0].active,true);
+  assert.deepEqual((await owner.query('select active,version,enabled_operation_id from maintenance_private.maintenance_state')).rows[0],
+    {active:true,version:'5',enabled_operation_id:nextOp});
+  await expectMaintenance(service.query("insert into storage.objects(bucket_id,name) values('product-images','second-run.jpg')"));
   await owner.query('select maintenance_private.disable($1,5,$2)',[crypto.randomUUID(),'integration complete']);
-  assert.equal((await owner.query('select active from maintenance_private.maintenance_state')).rows[0].active,false);
+  assert.deepEqual((await owner.query('select active,version from maintenance_private.maintenance_state')).rows[0],{active:false,version:'6'});
   await assert.rejects(owner.query('select maintenance_private.recover_fail_closed($1,6,$2)',[crypto.randomUUID(),'must remain inactive']),/recovery_must_not_enable/);
   assert.equal((await owner.query('select count(*) n from maintenance_private.maintenance_events')).rows[0].n,'6');
 

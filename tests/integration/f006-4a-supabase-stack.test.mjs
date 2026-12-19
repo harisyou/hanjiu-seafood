@@ -96,6 +96,9 @@ async function inspectStorageUpload(response,correlation={}){
   const mediaType=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   const contentType=['application/json','application/problem+json','text/plain','text/html'].includes(mediaType)
     ? mediaType : mediaType ? 'other' : null;
+  const responseDate=response.headers.get('date');
+  const serverTime=responseDate && /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(responseDate)
+    ? Date.parse(responseDate) : NaN;
   const requestIds={};
   for(const key of ['sb-request-id','x-request-id','cf-ray']){
     const value=response.headers.get(key);
@@ -124,6 +127,7 @@ async function inspectStorageUpload(response,correlation={}){
   }
   return {probe:'service-role Storage upload',method:'POST',...correlation,status:response.status,
     contentType,requestIds,structure,fields,
+    responseDate:Number.isFinite(serverTime)?new Date(serverTime).toISOString():null,
     maintenanceError:response.status>=400&&attributed?'maintenance_mode_active':null};
 }
 
@@ -346,7 +350,9 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
   const beforePath=`maintenance-tests/${runId}/before.txt`;const blockedPath=`maintenance-tests/${runId}/blocked.txt`;let testError;let started=false;let apiVerified=false;
   const operationId=crypto.randomUUID();const versions=[];const attemptedPaths=new Set();
   const evidence={origin:null,time:new Date().toISOString(),commit:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
-    operationId,runId,http:[],storageChecks:[],storage:{metadata:'UNVERIFIED',apiVisible:'UNVERIFIED',s3Visible:'UNVERIFIED',physical:'UNVERIFIED'},cleanup:'NOT_STARTED'};
+    operationId,runId,http:[],storageChecks:[],storage:{clientRejection:'UNVERIFIED',guardExecution:'UNVERIFIED',
+      requestCorrelation:'UNVERIFIED',attribution:'UNVERIFIED',metadata:'UNVERIFIED',
+      apiVisible:'UNVERIFIED',s3Visible:'UNVERIFIED',physical:'UNVERIFIED'},cleanup:'NOT_STARTED'};
   try{
     db=ownerClient();
     stage='connection.open';
@@ -409,11 +415,17 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
     stage='storage.active_upload';
     attemptedPaths.add(blockedPath);
     const correlation={operationId,objectPath:blockedPath,startedAt:new Date().toISOString(),expectedMaintenanceVersion:versions[0]};
+    const uploadStartMonotonic=performance.now();
     evidence.storage.activeUploadAttempt=correlation;
     const upload=await inspectStorageUpload(await fetch(`${base}/storage/v1/object/product-images/${blockedPath}`,
       {method:'POST',headers:{...headers(service),'Content-Type':'text/plain','x-upsert':'true'},body:'must not persist'}),
       correlation);
     evidence.http.push(upload);
+    upload.elapsedMs=Math.round(performance.now()-uploadStartMonotonic);
+    evidence.storage.clientRejection=upload.status>=400?'PASS':'FAIL';
+    evidence.storage.attribution=upload.maintenanceError?'PASS':
+      upload.status===500 && upload.fields.some(field=>field.path==='root' && field.code==='DatabaseError')
+        ? 'AWAITING_SERVER_EVIDENCE':'FAIL';
     await removeAndVerify(db,blockedPath,{setStage:value=>{stage=value;},records:evidence.storageChecks,
       scope:'active.storage',deleteObject:false});
     evidence.storage.metadata='ABSENT';

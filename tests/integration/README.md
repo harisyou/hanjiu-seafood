@@ -144,3 +144,41 @@ A generic HTTP 500 still fails the harness even if API absence and cleanup
 pass. If logs establish the cause, record that separately without changing the
 automated result. Check inactive state, the audit versions for this operation,
 and run-prefix cleanup before any subsequent run.
+
+### Review a wrapped Storage error offline
+
+Preserve the harness JSON report and the original source rows in a restricted
+location outside Git. Prepare a separate sanitized JSON projection with
+`gateway`, `storage`, and `audit`. Use these fields:
+
+- Both HTTP rows: `recordId`, `requestId`, `origin`, `path`, `method`,
+  numeric `status`, and UTC `time` ending in `Z`. Include `role` on the gateway
+  row. Map the Storage request ID from a verified shared gateway ID field.
+- Storage row: `originalError` with `sqlstate`, `message`, and `context`, only
+  if that exact request's server event contains the original error or a verified
+  join links it to a Postgres record. Preserve the linked source row and join
+  fields for independent review. Leave this field absent for a time-only match.
+- Audit: `origin`, `enabled` and `disabled`. Each audit row includes
+  `recordId` (its operation UUID), string `oldVersion`, string `newVersion`,
+  and UTC `time`. Include `operationId` on the enable row.
+
+Run `node scripts/review-maintenance-storage-evidence.mjs report.json evidence.json`.
+`MATCH_REQUIRES_SOURCE_REVIEW` means the supplied fields agree. The reviewer
+must still verify them against the trusted source rows. The command does not
+authenticate exports or promote the Cloud run or release gate to PASS.
+Missing or expired logs leave attribution pending.
+
+The database starts the fifth run at version 4. Enable moves it to 5. If
+attribution fails, cleanup should move it to 6. If attribution passes in the
+harness, runtime confirmation advances to 6 before disable advances to 7.
+Preserve existing audit history in either case.
+
+For S3 visibility, use the disposable project's S3-compatible endpoint and a
+test-only credential. Verify access with a known existing control key. Check
+`HeadObject` for the exact failed upload key, then paginate `ListObjectsV2`
+under the run prefix and compare exact keys. Treat denied or ambiguous responses
+as unverified. When versioning is enabled, inspect version listings as well.
+S3-compatible visibility, the metadata table, and API GET/List are distinct
+checks. Physical storage requires independent backend inspection or provider
+evidence for the internal key and version. A self-hosted backend with direct
+read-only visibility can verify the cleanup mechanism in that environment.
