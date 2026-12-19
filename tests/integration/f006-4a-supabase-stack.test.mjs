@@ -78,12 +78,9 @@ async function expectMaintenance(response,label,evidence){
   const body=await bodyText(response);
   let payload;
   try { payload=JSON.parse(body); } catch {}
-  const rest=label.startsWith('active ');
-  const blocked=response.status>=400 && (rest
-    ? payload?.code==='55000' && payload?.message==='maintenance_mode_active'
-    : /\bmaintenance_mode_active\b/.test(body));
-  evidence.push({probe:label,method:label.startsWith('active ') ? label.split(' ')[1] : 'POST',
-    status:response.status,code:rest&&blocked?'55000':null,maintenanceError:blocked?'maintenance_mode_active':null});
+  const blocked=response.status>=400 && payload?.code==='55000' && payload?.message==='maintenance_mode_active';
+  evidence.push({probe:label,method:label.split(' ')[1],
+    status:response.status,code:blocked?'55000':null,maintenanceError:blocked?'maintenance_mode_active':null});
   assert.ok(blocked,`${label}: expected maintenance_mode_active (HTTP ${response.status})`);
 }
 
@@ -94,6 +91,78 @@ function ownsMaintenance(state,audit,operationId,versions){
 
 const storageCodes=new Set(['NoSuchKey','not_found','NoSuchBucket','TenantNotFound','InvalidJWT',
   'AccessDenied','unauthorized','InvalidRequest','InvalidKey','InternalError','DatabaseError','SlowDown']);
+
+async function inspectStorageUpload(response,correlation={}){
+  const mediaType=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  const contentType=['application/json','application/problem+json','text/plain','text/html'].includes(mediaType)
+    ? mediaType : mediaType ? 'other' : null;
+  const requestIds={};
+  for(const key of ['sb-request-id','x-request-id','cf-ray']){
+    const value=response.headers.get(key);
+    if(value && /^(?:[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|[a-f0-9]{16,32}(?:-[A-Z]{3})?)$/i.test(value))
+      requestIds[key]=value;
+  }
+  let payload;
+  let structure='unparseable';
+  try {
+    payload=JSON.parse(await response.text());
+    structure=Array.isArray(payload)?'json_array':payload && typeof payload==='object'?'json_object':'json_scalar';
+  } catch {}
+  const object=value=>value && typeof value==='object' && !Array.isArray(value);
+  const knownCodes=new Set([...storageCodes,'55000','Internal','internal_server_error','database_error']);
+  const fields=[];
+  let attributed=false;
+  for(const [path,value] of [['root',payload],['error',payload?.error],['cause',payload?.cause],['error.cause',payload?.error?.cause]]){
+    if(!object(value)) continue;
+    const code=[value.code,value.error].find(candidate=>knownCodes.has(candidate))??null;
+    const maintenanceMessage=value.message==='maintenance_mode_active';
+    const wrapped=code==='DatabaseError'||code==='database_error';
+    if(maintenanceMessage && (code==='55000'||wrapped||path==='root' && value.code==null && value.error==null)) attributed=true;
+    const reportedStatus=Number(value.statusCode??value.httpStatusCode);
+    fields.push({path,code,maintenanceMessage,
+      reportedStatus:Number.isInteger(reportedStatus)&&reportedStatus>=100&&reportedStatus<=599?reportedStatus:null});
+  }
+  return {probe:'service-role Storage upload',method:'POST',...correlation,status:response.status,
+    contentType,requestIds,structure,fields,
+    maintenanceError:response.status>=400&&attributed?'maintenance_mode_active':null};
+}
+
+test('Storage upload distinguishes an explicit wrapped database denial from generic errors',async()=>{
+  const cases=[
+    [Response.json({code:'DatabaseError',cause:{code:'55000',message:'maintenance_mode_active'}},{status:500}),'maintenance_mode_active','json_object'],
+    [Response.json({code:'DatabaseError',message:'maintenance_mode_active'},{status:500}),'maintenance_mode_active','json_object'],
+    [Response.json({code:'InternalError',message:'maintenance_mode_active'},{status:500}),null,'json_object'],
+    [Response.json({code:'DatabaseError',message:'Internal Server Error',detail:'maintenance_mode_active'},{status:500}),null,'json_object'],
+    [new Response('<html>maintenance_mode_active</html>',{status:500}),null,'unparseable'],
+    [Response.json({code:'55000',message:'maintenance_mode_active'},{status:200}),null,'json_object']
+  ];
+  for(const [response,error,structure] of cases){
+    const result=await inspectStorageUpload(response);
+    assert.equal(result.maintenanceError,error);
+    assert.equal(result.structure,structure);
+  }
+});
+
+test('Storage upload diagnostics omit secrets and retain only approved correlation headers',async()=>{
+  const secret='secret.JWT.password';
+  const id='6d45e2d2-508d-4a7a-9407-2a71adaa396a';
+  const result=await inspectStorageUpload(Response.json({
+    code:secret,error:secret,message:secret,detail:secret,token:secret,cause:{code:secret,message:secret}
+  },{status:500,headers:{'sb-request-id':id,'x-request-id':secret,'set-cookie':secret,authorization:secret,apikey:secret}}));
+  assert.deepEqual(result.requestIds,{'sb-request-id':id});
+  assert.equal(result.contentType,'application/json');
+  assert.equal(result.maintenanceError,null);
+  assert.ok(!JSON.stringify(result).includes(secret));
+});
+
+test('cleanup accepts an owned run starting from existing maintenance version 2',()=>{
+  const initial='2';
+  const enabled=String(BigInt(initial)+1n);
+  assert.equal(ownsMaintenance({active:true,enabled_operation_id:'run',version:'3'},
+    {new_version:'3'},'run',[enabled]),true);
+  assert.equal(ownsMaintenance({active:true,enabled_operation_id:'old',version:'3'},
+    {new_version:'3'},'run',[enabled]),false);
+});
 
 function storageError(body){
   const code=[body?.code,body?.error].find(value=>storageCodes.has(value)) ?? null;
@@ -339,11 +408,18 @@ test('F006-4a isolated Supabase Data API and Storage integration',{skip:!enabled
 
     stage='storage.active_upload';
     attemptedPaths.add(blockedPath);
-    await expectMaintenance(await fetch(`${base}/storage/v1/object/product-images/${blockedPath}`,{method:'POST',headers:{...headers(service),'Content-Type':'text/plain','x-upsert':'true'},body:'must not persist'}),'service-role Storage upload',evidence.http);
+    const correlation={operationId,objectPath:blockedPath,startedAt:new Date().toISOString(),expectedMaintenanceVersion:versions[0]};
+    evidence.storage.activeUploadAttempt=correlation;
+    const upload=await inspectStorageUpload(await fetch(`${base}/storage/v1/object/product-images/${blockedPath}`,
+      {method:'POST',headers:{...headers(service),'Content-Type':'text/plain','x-upsert':'true'},body:'must not persist'}),
+      correlation);
+    evidence.http.push(upload);
     await removeAndVerify(db,blockedPath,{setStage:value=>{stage=value;},records:evidence.storageChecks,
       scope:'active.storage',deleteObject:false});
     evidence.storage.metadata='ABSENT';
     evidence.storage.apiVisible='ABSENT';
+    stage='storage.active_upload.attribution';
+    assert.equal(upload.maintenanceError,'maintenance_mode_active','Storage rejection could not be attributed to maintenance');
 
     stage='maintenance.confirm';
     const active=(await db.query('select version from maintenance_private.maintenance_state where singleton')).rows[0];

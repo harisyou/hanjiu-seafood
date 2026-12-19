@@ -122,3 +122,25 @@ when available, S3 visibility separately. If the backend cannot be inspected
 directly, physical absence remains UNVERIFIED even if the S3-compatible
 endpoint reports no object. Treat unexpected successful writes or ambiguous
 cleanup as blockers. This section is a manual test protocol.
+
+## Collect Cloud Storage evidence during the run
+
+On the disposable project, verify the identity marker is current and
+maintenance is inactive. Preserve the existing version and audit history.
+Open Logs in Supabase Studio before starting the owner-approved test. Keep
+Storage, API Gateway, and Postgres available and record the UTC test window.
+
+Save the harness report outside Git. Immediately filter Storage and API
+Gateway by the reported object path ending in `blocked.txt`, POST, and the
+request IDs when available. Compare the matching Storage event with Postgres
+errors in the same window. Attribute a wrapped error to the gate only if the
+logs connect that exact upload to SQLSTATE `55000` and
+`maintenance_mode_active` from the storage object guard. Data API rejections
+can have the same SQLSTATE, so a timestamp match by itself is insufficient.
+Store only the sanitized identifiers, UTC times, HTTP status, SQLSTATE, and
+recognized error markers before retention expires.
+
+A generic HTTP 500 still fails the harness even if API absence and cleanup
+pass. If logs establish the cause, record that separately without changing the
+automated result. Check inactive state, the audit versions for this operation,
+and run-prefix cleanup before any subsequent run.
